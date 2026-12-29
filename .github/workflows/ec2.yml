@@ -1,0 +1,98 @@
+name: FastAPI CI/CD
+
+on:
+  pull_request:
+    branches: [master]
+  push:
+    branches: [master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  smoke-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Build and smoke-test the API
+        shell: bash
+        run: |
+          docker build -t aws-trail-ci .
+          docker run -d --name aws-trail-ci -p 127.0.0.1:18000:8000 aws-trail-ci
+          trap 'docker rm -f aws-trail-ci >/dev/null' EXIT
+          for attempt in {1..20}; do
+            if curl --fail --silent --max-time 2 http://127.0.0.1:18000/ |
+              jq -e '.message == "Welcome to Employee API"' >/dev/null; then
+              exit 0
+            fi
+            sleep 2
+          done
+          docker logs aws-trail-ci
+          exit 1
+
+  deploy:
+    needs: smoke-test
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/master' && vars.EC2_DEPLOY_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    concurrency:
+      group: aws-trail-ec2
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      EC2_INSTANCE_ID: ${{ vars.EC2_INSTANCE_ID }}
+    steps:
+      - uses: actions/checkout@v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Get temporary AWS credentials
+        uses: aws-actions/configure-aws-credentials@v5.1.1
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      - name: Deploy through Systems Manager
+        shell: bash
+        run: |
+          [[ "$EC2_INSTANCE_ID" =~ ^i-[0-9a-f]+$ ]]
+          [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]]
+          parameters=$(jq -cn --arg commit "$GITHUB_SHA" --rawfile script deploy/ec2.sh '
+            {commands: ["bash -s -- " + $commit + " <<\u0027DEPLOY_SCRIPT\u0027\n" + $script + "DEPLOY_SCRIPT"],
+             executionTimeout: ["600"]}')
+          command_id=$(aws ssm send-command \
+            --instance-ids "$EC2_INSTANCE_ID" \
+            --document-name AWS-RunShellScript \
+            --timeout-seconds 60 \
+            --parameters "$parameters" \
+            --query 'Command.CommandId' --output text)
+          echo "SSM command $command_id"
+
+          for attempt in {1..125}; do
+            if result=$(aws ssm get-command-invocation --command-id "$command_id" \
+              --instance-id "$EC2_INSTANCE_ID" --output json 2>&1); then
+              status=$(jq -r '.Status' <<< "$result")
+              case "$status" in
+                Pending|InProgress|Delayed|Cancelling) ;;
+                *)
+                  jq -r '.StandardOutputContent, .StandardErrorContent' <<< "$result"
+                  echo "SSM status: $status"
+                  [[ "$status" == Success ]]
+                  exit
+                  ;;
+              esac
+            elif [[ "$result" != *InvocationDoesNotExist* ]]; then
+              printf '%s\n' "$result" >&2
+              exit 1
+            fi
+            sleep 6
+          done
+          echo "Timed out waiting for SSM command $command_id" >&2
+          exit 1
